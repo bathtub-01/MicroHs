@@ -2,7 +2,7 @@
 -- A parser either fails or returns a value and the unconsumed input.
 module Parser
   ( Parser, parseAll, failure, (<|>)
-  , satisfy, char, literal, spaces, spaces1, integer, word
+  , satisfy, char, literal, spaces, spaces1, integer, integerList, word
   ) where
 
 import Prelude()
@@ -115,3 +115,16 @@ parseAll p input =
   case runParser (spaces >> p >>= \value -> spaces >> eof >> return value) input of
     Nothing -> Nothing
     Just (value, _) -> Just value
+
+-- Bracketed, comma-separated signed integers, e.g. [3, -1, 4].
+-- Trims whitespace around each comma and the closing bracket.
+-- The enclosing parseAll rejects dangling commas and trailing garbage.
+integerList :: Parser [Int]
+integerList =
+  char (Char 91) >> spaces >>
+  ((char (Char 93) >> return []) <|> nonempty)
+  where
+    nonempty =
+      integer >>= \first ->
+      many (spaces >> char (Char 44) >> spaces >> integer) >>= \rest ->
+      spaces >> char (Char 93) >> return (first:rest)

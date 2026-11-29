@@ -5,6 +5,7 @@ import Prelude()
 import NanoPrelude
 import Parser
 import GameOfLife (runGame)
+import TimeTravel (timeTravel)
 
 -- Command syntax ------------------------------------------------------------
 
@@ -23,6 +24,9 @@ commands =
         if n >= 0 && n <= 40
           then return (Reply (intToString (fib n)))
           else failure)
+  <|> command "tardis" (
+        spaces1 >> integerList >>= \xs ->
+        return (Reply (timeTravel xs)))
   <|> command "caesar" (
         spaces1 >> integer >>= \n ->
         spaces1 >> word >>= \s ->

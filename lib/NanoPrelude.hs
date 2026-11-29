@@ -4,6 +4,8 @@ module NanoPrelude(
   module Data.List_Type,
   module NanoPrelude,
   module Ouros.Monad,
+  module Ouros.State,
+  module Ouros.Tardis,
   module Ouros.IO,
   module Ouros.Char_String,
 ) where
@@ -14,6 +16,8 @@ import Data.Bool
 import Data.List_Type
 import Ouros.Char_String
 import Ouros.Monad
+import Ouros.State
+import Ouros.Tardis
 import Ouros.IO
 
 seq :: forall a b . a -> b -> b
