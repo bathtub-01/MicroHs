@@ -80,6 +80,12 @@ infixl 7 *
 (*) :: Int -> Int -> Int
 (*) = primitive "*" 
 
+div :: Int -> Int -> Int
+div = primitive "div"
+
+mod :: Int -> Int -> Int
+mod = primitive "mod"
+
 infix 4 ==,/=
 (==) :: Int -> Int -> Bool
 (==) = primitive "=="
@@ -105,9 +111,9 @@ max x y = if x <= y then y else x
 
 abs n = if 0 <= n then n else 0 - n
 
-div x y = case divMod x y of (d, m) -> d
+-- div x y = case divMod x y of (d, m) -> d
 
-mod x y = case divMod x y of (d, m) -> m
+-- mod x y = case divMod x y of (d, m) -> m
 
 divMod x y = let  y2 = y + y in
              if y2 <= x

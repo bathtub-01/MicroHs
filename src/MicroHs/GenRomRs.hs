@@ -80,6 +80,12 @@ y = atomIndent "Y,\n"
 seqStr :: String -> String
 seqStr = atomIndent "Seq,\n"
 
+divStr :: String -> String
+divStr = atomIndent "Prm(Div, false),\n"
+
+modStr :: String -> String
+modStr = atomIndent "Prm(Mod, false),\n"
+
 io :: Bool -> String -> String
 io True = atomIndent "IO(true),\n"
 io _    = atomIndent "IO(false),\n"
@@ -126,6 +132,8 @@ putAtom atm =
   let
     atom (Prm "Y") = y
     atom (Prm "seq") = seqStr
+    atom (Prm "div") = divStr
+    atom (Prm "mod") = modStr
     atom (Prm "IO.Write") = io True
     atom (Prm "IO.Read")  = io False
     atom (Prm op) = if "error" `isPrefixOf` op
