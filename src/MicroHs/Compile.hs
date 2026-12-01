@@ -254,31 +254,10 @@ compileModule flags wrapRoot impt mn pathfn file = do
   () <- return $ rnfErr $ tBindingsOf dmdl
   t4 <- liftIO getTimeMilli
   -- liftIO $ putStrLn $ "desugared:\n" ++ show (tBindingsOf dmdl) -- show lambda terms
-  let
-    opMoved =
-      let
-        isOp (Lit (LPrim "==")) = True
-        isOp _ = False
-        ops = filter (\(_, e) -> isOp e) (tBindingsOf dmdl)
-        nonOps = filter (\(_, e) -> not $ isOp e) (tBindingsOf dmdl)
-        subOps :: Exp -> Exp
-        subOps (Var i)
-          | i == mkIdent "NanoPrelude.+" = Lit (LPrim "+")
-          | i == mkIdent "NanoPrelude.-" = Lit (LPrim "-")
-          | i == mkIdent "NanoPrelude.*" = Lit (LPrim "*")
-          | i == mkIdent "NanoPrelude.==" = Lit (LPrim "==")
-          | i == mkIdent "NanoPrelude./=" = Lit (LPrim "/=")
-          | i == mkIdent "NanoPrelude.<" = Lit (LPrim "<")
-          | i == mkIdent "NanoPrelude.<=" = Lit (LPrim "<=")
-          | i == mkIdent "NanoPrelude.>" = Lit (LPrim ">")
-          | i == mkIdent "NanoPrelude.>=" = Lit (LPrim ">=")
-          | i == mkIdent "NanoPrelude.negate" = Lit (LPrim "neg")
-          | otherwise = Var i
-        subOps (App f a) = App (subOps f) (subOps a)
-        subOps (Lam x a) = Lam x (subOps a)
-        subOps ae = ae
-      in
-        map (\(i, e) -> (i, subOps e)) (tBindingsOf dmdl)
+  -- Numeric operators in NanoPrelude are dictionary selectors now.
+  -- Do not rewrite them to integer primitives by their source names.
+  -- Concrete instance bodies already contain their own LPrim identifiers.
+  let desugared = tBindingsOf dmdl
   let
     -- Apply the initial World to the body of main, rather than generating
     -- a second entry function.  This happens after type checking/desugaring
@@ -291,13 +270,13 @@ compileModule flags wrapRoot impt mn pathfn file = do
     wrapped = [ (i, if wrapMain && i == mainName
                        then App (forOuros e) (Lit (LInt 1993))
                        else forOuros e)
-              | (i, e) <- opMoved ]
+              | (i, e) <- desugared ]
     scGraphs = [ (i, compileEsc e) | (i, e) <- wrapped ]
     -- The cache must retain the original meaning of main.  In particular,
     -- ordinary .comb/C builds must not inherit the Ouros World argument.
     cacheGraphs = if wrapMain
                     then zipWith (\(i, e) (_, ce) ->
-                           (i, if i == mainName then compileEsc (forOuros e) else ce)) opMoved scGraphs
+                           (i, if i == mainName then compileEsc (forOuros e) else ce)) desugared scGraphs
                     else scGraphs
   let
     cmdl = setBindings dmdl scGraphs

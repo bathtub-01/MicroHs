@@ -65,6 +65,19 @@ nameFloatW = "Primitives.FloatW"
 identFloatW :: Ident
 identFloatW = mkIdentB nameFloatW
 
+-- NanoPrelude has its own small Num class.  Resolve its literal method
+-- by identity, not merely by spelling, so ordinary MicroHs modules retain
+-- their Integer/Rational desugaring.  The regular unqualified NanoPrelude
+-- import exposes this method (as does NanoPrelude itself).
+nanoFromInt :: SLoc -> T (Maybe Expr)
+nanoFromInt loc = do
+  vals <- gets valueTable
+  let resolve name = case stLookup "value" (mkIdentSLoc loc name) vals of
+        Right (Entry e@(EVar i) t) | i == mkIdent "NanoPrelude.fromInt" ->
+          Just (EQVar (setSLocExpr loc e) t)
+        _ -> Nothing
+  return $ resolve "NanoPrelude.fromInt" <|> resolve "fromInt"
+
 nameChar :: String
 nameChar = "Primitives.Char"
 identChar :: Ident
@@ -1370,6 +1383,16 @@ tInferDefs smap fcns = do
         tc (PatBind p e)       _ = do tcPatBind PatBind p e; return ()
         tc _ _ = impossible
     zipWithM_ tc fcns xts
+  -- An inferred NanoPrelude main is a concrete machine entry point, not
+  -- a function taking a hidden numeric dictionary.  Keep ordinary inferred
+  -- helper functions polymorphic and leave standard MicroHs inference alone.
+  nf <- nanoFromInt noSLoc
+  when (isJust nf && any ((== mkIdent "main") . fst) xts) $ do
+    _ <- solveConstraints
+    cs <- gets constraints
+    vs <- getMetaTyVars (map snd cs)
+    _ <- mapM defaultOneTyVar vs
+    return ()
   -- Get the unsolved constraints
   ctx <- getUnsolved
   -- For each definition, quantify over the free meta variables, and include
@@ -1717,18 +1740,23 @@ tcExprR mt ae =
                               | v == identFloatW  -> tcLit  mt loc (LDouble (fromInteger i))
                               | v == identInteger -> tcLit  mt loc lit
                 _ -> do
-                  (f, ft) <- tInferExpr (EVar (mkBuiltin loc "fromInteger"))
-                  (_at, rt) <- unArrow loc ft
-                  -- We don't need to check that _at is Integer, it's part of the fromInteger type.
-                  instSigma loc (EApp f ae) rt mt
+                  nf <- nanoFromInt loc
+                  case nf of
+                    -- Pass a machine Int directly; do not construct a big Integer.
+                    Just f -> tcExpr mt (EApp f (ELit loc (LInt (fromInteger i))))
+                    Nothing -> do
+                      (f, ft) <- tInferExpr (EVar (mkBuiltin loc "fromInteger"))
+                      (_at, rt) <- unArrow loc ft
+                      instSigma loc (EApp f ae) rt mt
             LRat r -> do
               mex <- getExpected mt
+              nf <- nanoFromInt loc
               case mex of
-                Just (EVar v) | v == mkIdent nameFloatW -> tcLit mt loc (LDouble (fromRational r))
+                Just (EVar v) | v == identFloatW -> tcLit mt loc (LDouble (fromRational r))
+                _ | isJust nf -> tcLit mt loc (LDouble (fromRational r))
                 _ -> do
                   (f, ft) <- tInferExpr (EVar (mkBuiltin loc "fromRational"))
                   (_at, rt) <- unArrow loc ft
-                  -- We don't need to check that _at is Rational, it's part of the fromRational type.
                   instSigma loc (EApp f ae) rt mt
             -- NanoPrelude strings are plain [NanoPrelude.Char], not
             -- overloaded strings.  No fromString call is required.

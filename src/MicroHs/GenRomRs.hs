@@ -56,6 +56,20 @@ opConvert ">=" = ("LT", "true")
 opConvert "+" = ("Add", "false")
 opConvert "-" = ("Sub", "false")
 opConvert "*" = ("Mul", "false")
+-- Float comparisons are explicit: complementing <= or < is wrong for NaN.
+opConvert "f+" = ("FAdd", "false")
+opConvert "f-" = ("FSub", "false")
+opConvert "f*" = ("FMul", "false")
+opConvert "f/" = ("FDiv", "false")
+opConvert "f==" = ("FEQ", "false")
+opConvert "f/=" = ("FNE", "false")
+opConvert "f<" = ("FLT", "false")
+opConvert "f<=" = ("FLE", "false")
+opConvert "f>" = ("FGT", "false")
+opConvert "f>=" = ("FGE", "false")
+opConvert "fneg" = ("FNeg", "false")
+opConvert "itof" = ("IToF", "false")
+opConvert op = error ("Ouros: unsupported primitive " ++ show op)
 
 ptr :: Int -> Bool -> (String -> String)
 ptr n oc = if oc
@@ -140,6 +154,7 @@ putAtom atm =
                       then err $ read (drop 5 op)
                       else prim op
     atom (Int i) = int i
+    atom (Float d) = atomIndent ("Float(" ++ show d ++ "),\n")
     atom (Com a p) = comb a p
     atom (Fun p) = ptr p False
     atom (Ptr p hc) = ptr p hc

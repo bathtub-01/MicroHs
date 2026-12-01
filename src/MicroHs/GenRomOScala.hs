@@ -72,6 +72,7 @@ putAtom (Prm op)
   | "error" `isPrefixOf` op = err $ read (drop 5 op)
   | otherwise = prim op
 putAtom (Int i) = int i
+putAtom (Float d) = ("floatBuilder(" ++) . (show d ++) . ("),\n" ++)
 putAtom (Com a p) = comb a p
 putAtom (Fun p) = ptr p False
 putAtom (Ptr p hc) = ptr p hc

@@ -3,6 +3,7 @@ module NanoPrelude(
   module Data.Bool,
   module Data.List_Type,
   module NanoPrelude,
+  default Num,
   module Ouros.Monad,
   module Ouros.State,
   module Ouros.Tardis,
@@ -12,6 +13,7 @@ module NanoPrelude(
 
 import Prelude()
 import Data.Int
+import Primitives(FloatW)
 import Data.Bool
 import Data.List_Type
 import Ouros.Char_String
@@ -68,53 +70,94 @@ infixr 9 .
 --not False = True
 --not True  = False
   
+-- Float is the compiler's existing unboxed floating-point type.
+-- Its target precision/bit encoding is determined by Ouros, not the host.
+type Float = FloatW
+
 infixl 6 +,-
-infixl 7 *
+infixl 7 *,/
+infix 4 ==,/=
+infix 4 <,<=,>,>=
 
-(+) :: Int -> Int -> Int
-(+) = primitive "+"
+-- Deliberately independent of the standard MicroHs numeric classes.
+-- fromInt is the small-target replacement for overloaded fromInteger.
+class Num a where
+  (+) :: a -> a -> a
+  (-) :: a -> a -> a
+  (*) :: a -> a -> a
+  (/) :: a -> a -> a
+  negate :: a -> a
+  fromInt :: Int -> a
 
-(-) :: Int -> Int -> Int
-(-) = primitive "-"
+class Eq a where
+  (==) :: a -> a -> Bool
+  (/=) :: a -> a -> Bool
 
-(*) :: Int -> Int -> Int
-(*) = primitive "*" 
+class Eq a => Ord a where
+  (<) :: a -> a -> Bool
+  (<=) :: a -> a -> Bool
+  (>) :: a -> a -> Bool
+  (>=) :: a -> a -> Bool
 
+default Num (Int, Float)
+
+instance Num Int where
+  (+) = primitive "+"
+  (-) = primitive "-"
+  (*) = primitive "*"
+  (/) = primitive "div"
+  negate x = (primitive "-" :: Int -> Int -> Int) 0 x
+  fromInt x = x
+
+instance Num FloatW where
+  (+) = primitive "f+"
+  (-) = primitive "f-"
+  (*) = primitive "f*"
+  (/) = primitive "f/"
+  negate = primitive "fneg"
+  fromInt = primitive "itof"
+
+instance Eq Int where
+  (==) = primitive "=="
+  (/=) = primitive "/="
+
+instance Eq FloatW where
+  (==) = primitive "f=="
+  (/=) = primitive "f/="
+
+instance Ord Int where
+  (<) = primitive "<"
+  (<=) = primitive "<="
+  (>) = primitive ">"
+  (>=) = primitive ">="
+
+instance Ord FloatW where
+  (<) = primitive "f<"
+  (<=) = primitive "f<="
+  (>) = primitive "f>"
+  (>=) = primitive "f>="
+
+-- / on Int intentionally has the same semantics as the Ouros div primitive.
 div :: Int -> Int -> Int
 div = primitive "div"
 
 mod :: Int -> Int -> Int
 mod = primitive "mod"
 
-infix 4 ==,/=
-(==) :: Int -> Int -> Bool
-(==) = primitive "=="
-
-(/=) :: Int -> Int -> Bool
-(/=) = primitive "/="
-
-infix 4 <,<=,>,>=
-(<) :: Int -> Int -> Bool
-(<) = primitive "<"
-(<=) :: Int -> Int -> Bool
-(<=) = primitive "<="
-(>) :: Int -> Int -> Bool
-(>) = primitive ">"
-(>=) :: Int -> Int -> Bool
-(>=) = primitive ">="
-
-negate x = primitive "neg"
-
+min :: Ord a => a -> a -> a
 min x y = if x <= y then x else y
 
+max :: Ord a => a -> a -> a
 max x y = if x <= y then y else x
 
-abs n = if 0 <= n then n else 0 - n
+abs :: (Num a, Ord a) => a -> a
+abs n = if 0 <= n then n else negate n
 
 -- div x y = case divMod x y of (d, m) -> d
 
 -- mod x y = case divMod x y of (d, m) -> m
 
+divMod :: Int -> Int -> (Int, Int)
 divMod x y = let  y2 = y + y in
              if y2 <= x
                then case divMod x y2 of
@@ -127,16 +170,20 @@ divMod x y = let  y2 = y + y in
                       then (1::Int, x - y)
                       else (0::Int, x    )
                       
+succ :: Int -> Int
 succ x = x + 1
 
+pred :: Int -> Int
 pred x = x - 1
 
 maximum :: [Int] -> Int
 maximum [] = 0
 maximum (x:ys) = foldr (\ y m -> if y > m then y else m) x ys
 
+enumFrom :: Int -> [Int]
 enumFrom n = n : enumFrom (n+1)
 
+enumFromTo :: Int -> Int -> [Int]
 enumFromTo l h = if l <= h then l : enumFromTo (l+1) h else []
 
 head (x : xs) = x
@@ -195,7 +242,7 @@ length =
     rec acc (n:ns) = rec (acc+1) ns
   in rec 0
 
-sum :: [Int] -> Int
+sum :: Num a => [a] -> a
 sum = foldr (+) 0
 -- sum = foldl' (+) 0 
 
@@ -216,6 +263,7 @@ any :: forall a . (a -> Bool) -> [a] -> Bool
 any p []       = False
 any p (x : xs) = (p x) || (any p xs)
 
+elem :: Eq a => a -> [a] -> Bool
 elem x []       = False
 elem x (y : ys) =
   if x == y
@@ -266,6 +314,7 @@ scanr1 f = rec
 and []       = True
 and (b : bs) = if b then and bs else False
 
+lookup :: Eq a => a -> [(a, b)] -> Maybe b
 lookup a [] = Nothing
 lookup a ((b, c) : rest) =
   if a == b

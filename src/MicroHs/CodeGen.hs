@@ -20,6 +20,7 @@ type Ptr = Int
 data Atom
   = Prm String -- Y, seq, operators and other `LPrim`
   | Int Int
+  | Float Double -- host literal value; target encoding is deferred
   | Com Arity Ptr -- Pointer to the comb image
   | Fun Ptr -- Pointer to the heap image
   | Ptr Ptr Bool -- Pointer to other Apps within AExp
@@ -35,6 +36,9 @@ expToAtom ae =
     Var f -> if "FUN" `isPrefixOf` i then Fun $ read (drop 3 i)
                else error ("Strange Var exists: " ++ i) where i = showIdent f
     Lit (LInt i) -> Int i
+    Lit (LDouble d)
+      | d - d /= 0 -> error "Ouros: non-finite floating-point literal"
+      | otherwise -> Float d
     Lit (LPrim s) -> Prm s
     Lit (LForImp s _) ->
       error ("Ouros cannot emit C foreign import: " ++ s)
