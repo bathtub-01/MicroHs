@@ -11,6 +11,7 @@ data Flags = Flags {
   speed      :: Bool,       -- show lines/s
   readCache  :: Bool,       -- read and use cache
   writeCache :: Bool,       -- generate cache
+  fullLaziness :: Bool,     -- preserve all maximal free applications in ESC abstraction
   useTicks   :: Bool,       -- emit ticks
   doCPP      :: Bool,       -- run ccphs on input files
   cppArgs    :: [String],   -- flags for CPP
@@ -38,6 +39,7 @@ defaultFlags dir = Flags {
   speed      = False,
   readCache  = False,
   writeCache = False,
+  fullLaziness = False,
   useTicks   = False,
   doCPP      = False,
   cppArgs    = [],

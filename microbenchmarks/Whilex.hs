@@ -30,40 +30,55 @@ data State
   = Final [(Var, Int)]
   | Inter Statement [(Var, Int)]
 
+value :: [(Var, Int)] -> Var -> (Int -> a) -> a
 value ((x, y) : s) v k =
   if x == v
     then k y
     else value s v k
 value [] v k = primitive "error42" -- ad-hoc fix
 
+update :: [(Var, Int)] -> Var -> ([(Var, Int)] -> a) -> Int -> a
 update [] v k i = k []
 update ((x, y) : s) v k i =
   if x == v
     then update s v (upd k v i) i
     else update s v (upd k x y) i
 
+upd :: ([(Var, Int)] -> a) -> Var -> Int -> [(Var, Int)] -> a
 upd k x y s = k ((x, y) : s)
 
+int :: Int -> (Int -> a) -> a
 int n k = if n == (0::Int) then k (0::Int) else k n
 
+bool :: Bool -> (Bool -> a) -> a
 bool False k = k False
 bool True k  = k True
 
+add :: (Int -> a) -> Int -> Int -> a
 add  k a b = int  (a + b  ) k
+sub :: (Int -> a) -> Int -> Int -> a
 sub  k a b = int  (a - b  ) k
+eq :: (Bool -> a) -> Int -> Int -> a
 eq   k a b = bool (a == b ) k
+leq :: (Bool -> a) -> Int -> Int -> a
 leq  k a b = bool (a <= b ) k
+notk :: (Bool -> a) -> Bool -> a
 notk k a   = bool (not a  ) k
+andk :: (Bool -> a) -> Bool -> Bool -> a
 andk k a b = bool (a && b) k
 
+seqq :: ((a -> c) -> d) -> (b -> c) -> (a -> b) -> d
 seqq f g k = f (comp g k)
+comp :: (b -> c) -> (a -> b) -> a -> c
 comp f g x = f (g x)
 
+aval :: Arith -> [(Var, Int)] -> (Int -> a) -> a
 aval (N n) s k = k n
 aval (V x) s k = value s x k
 aval (Add a1 a2) s k = seqq (aval a1 s) (aval a2 s) (add k)
 aval (Sub a1 a2) s k = seqq (aval a1 s) (aval a2 s) (sub k)
 
+bval :: Bools -> [(Var, Int)] -> (Bool -> a) -> a
 bval TRUE s k = k True
 bval FALSE s k = k False
 bval (Eq a1 a2) s k = seqq (aval a1 s) (aval a2 s) (eq k)
@@ -71,6 +86,7 @@ bval (Le a1 a2) s k = seqq (aval a1 s) (aval a2 s) (leq k)
 bval (Neg b) s k = bval b s (notk k)
 bval (And a1 a2) s k = seqq (bval a1 s) (bval a2 s) (andk k)
 
+sosstm :: Statement -> [(Var, Int)] -> State
 sosstm (Ass x a) s = aval a s (update s x Final)
 sosstm Skip s = Final s
 sosstm (Comp ss1 ss2) s =
@@ -82,14 +98,18 @@ sosstm (If b ss1 ss2) s = bval b s (cond s ss1 ss2)
 sosstm (While b ss) s =
   Inter (If b (Comp ss (While b ss)) Skip) s
 
+cond :: [(Var, Int)] -> Statement -> Statement -> Bool -> State
 cond s ss1 ss2 c = if c then Inter ss1 s else Inter ss2 s
 
+run :: State -> [(Var, Int)]
 run (Inter ss s) = run (sosstm ss s)
 run (Final s) = s
 
+ssos :: Statement -> [(Var, Int)] -> [(Var, Int)]
 ssos ss s = run (Inter ss s)
 
 -- Small main
+main :: Int
 main =
   let
     divide = While (Le (V 1) (V 0)) $

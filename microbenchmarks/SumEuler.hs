@@ -56,6 +56,7 @@ primeFactors :: Int -> [Int]
 primeFactors 1 = []
 primeFactors n = go n 2
   where
+    go :: Int -> Int -> [Int]
     go num divisor
       | divisor * divisor > num = if num > 1 then [num] else []
       | num `mod` divisor == 0 = divisor : go (num `div` divisor) divisor

@@ -10,6 +10,7 @@ fib n =
      else fib (n - 1) + fib (n - 2)
 
 -- Small main
+main :: Int
 main = fib 17
 
 -- Large main

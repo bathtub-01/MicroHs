@@ -52,8 +52,16 @@ import Paths_MicroHs(version, getDataDir)
 mhsVersion :: String
 mhsVersion = showVersion version
 
-mhsCacheName :: FilePath
-mhsCacheName = ".mhscache"
+-- Cached module bodies already contain ESCs.  Keep the two abstraction
+-- policies, and Ouros dictionary/literal lowering versus native output,
+-- separate.  Invalidate pre-optimisation Ouros cache entries.
+mhsCacheName :: Flags -> FilePath
+mhsCacheName flags
+  | isOurosRomOutput flags = ".mhscache-esc-ouros-dict-v1" ++
+      (if fullLaziness flags then "-full-laziness" else "-compact") ++
+      (if useTicks flags then "-ticks" else "")
+  | fullLaziness flags = ".mhscache-esc-full-laziness"
+  | otherwise          = ".mhscache-esc-compact"
 
 type Time = Int
 
@@ -76,24 +84,24 @@ compileMany flags mns ach = snd <$> runStateIO (mapM_ (compileModuleCached flags
 getCached :: Flags -> IO Cache
 getCached flags | not (readCache flags) = return emptyCache
 getCached flags = do
-  mcash <- loadCached mhsCacheName
+  mcash <- loadCached (mhsCacheName flags)
   case mcash of
     Nothing ->
       return emptyCache
     Just cash -> do
       when (loading flags || verbosityGT flags 0) $
-        putStrLn $ "Loading saved cache " ++ show mhsCacheName
+        putStrLn $ "Loading saved cache " ++ show (mhsCacheName flags)
       validateCache flags cash
 
 maybeSaveCache :: Flags -> Cache -> IO ()
 maybeSaveCache flags cash =
   when (writeCache flags) $ do
     when (verbosityGT flags 0) $
-      putStrLn $ "Saving cache " ++ show mhsCacheName
+      putStrLn $ "Saving cache " ++ show (mhsCacheName flags)
     -- This causes all kinds of chaos, probably because there
     -- will be equality tests of unevaluated thunks.
     -- () <- seq (rnfNoErr cash) (return ())
-    saveCache mhsCacheName cash
+    saveCache (mhsCacheName flags) cash
 
 compile :: Flags -> IdentModule -> Cache -> IO ((IdentModule, [LDef]), Symbols, Cache)
 compile flags nm ach = do
@@ -247,36 +255,50 @@ compileModule flags wrapRoot impt mn pathfn file = do
     liftIO $ putStrLn $ "type checked:\n" ++ showTModule showEDefs tmdl ++ "-----\n"
   () <- when False $ do               -- Always forcing is slower.  Maybe add a flag?
           mrnf tmdl `seq` return ()
+  cash <- get
   let
-    dmdl = desugar flags tmdl
+    -- Dictionary elimination must precede Scott case encoding: otherwise
+    -- solved local evidence can be captured and passed to both case arms.
+    raw = desugar flags tmdl
+    forOuros e = if isOurosRomOutput flags
+                    then lowerStrings (lowerOurosPatternFailures e)
+                    else e
+    abstractEsc = if fullLaziness flags then compileEscFullLazy else compileEsc
+    candidates = if isOurosRomOutput flags && not (useTicks flags)
+                   then nanoConcreteMethods glob' else []
+    -- Imported selectors/instances are already in ESC form.  Only build
+    -- a preliminary image of this module if it owns a candidate definition
+    -- (normally NanoPrelude itself); ordinary clients desugar just once.
+    owns (sel, d) = any ((== tModuleName tmdl) . qualOf) [sel, d]
+    localDefs = if any owns candidates
+                   then [(i, abstractEsc (forOuros e)) | (i, e) <- tBindingsOf raw]
+                   else []
+    knownDefs = M.fromList
+      (localDefs ++ concatMap tBindingsOf (cachedModules cash))
+    (rules, helpers) = nanoMethodRules (tModuleName tmdl) knownDefs candidates
+    dmdl = if null rules then raw else
+             desugar flags (setBindings tmdl (specialiseNanoMethods rules (tBindingsOf tmdl)))
+    used = concatMap (freeVars . snd) (tBindingsOf dmdl)
+    desugared = tBindingsOf dmdl ++ filter ((`elem` used) . fst) helpers
     mainName = qualIdent (tModuleName tmdl) (mkIdent "main")
     wrapMain = wrapRoot && isIOMain (mkIdent "main") tmdl
   () <- return $ rnfErr $ tBindingsOf dmdl
   t4 <- liftIO getTimeMilli
   -- liftIO $ putStrLn $ "desugared:\n" ++ show (tBindingsOf dmdl) -- show lambda terms
-  -- Numeric operators in NanoPrelude are dictionary selectors now.
-  -- Do not rewrite them to integer primitives by their source names.
-  -- Concrete instance bodies already contain their own LPrim identifiers.
-  let desugared = tBindingsOf dmdl
   let
     -- Apply the initial World to the body of main, rather than generating
     -- a second entry function.  This happens after type checking/desugaring
     -- and before combinator abstraction.
-    -- Lower literals before ESC abstraction for Ouros.  Other MicroHs
-    -- targets retain their original string-literal compilation path.
-    forOuros e = if isOurosRomOutput flags
-                    then lowerStrings (lowerOurosPatternFailures e)
-                    else e
     wrapped = [ (i, if wrapMain && i == mainName
                        then App (forOuros e) (Lit (LInt 1993))
                        else forOuros e)
               | (i, e) <- desugared ]
-    scGraphs = [ (i, compileEsc e) | (i, e) <- wrapped ]
+    scGraphs = [ (i, abstractEsc e) | (i, e) <- wrapped ]
     -- The cache must retain the original meaning of main.  In particular,
     -- ordinary .comb/C builds must not inherit the Ouros World argument.
     cacheGraphs = if wrapMain
                     then zipWith (\(i, e) (_, ce) ->
-                           (i, if i == mainName then compileEsc (forOuros e) else ce)) desugared scGraphs
+                           (i, if i == mainName then abstractEsc (forOuros e) else ce)) desugared scGraphs
                     else scGraphs
   let
     cmdl = setBindings dmdl scGraphs
@@ -291,8 +313,11 @@ compileModule flags wrapRoot impt mn pathfn file = do
       tThis = tParse + tTCDesug + tAbstract
       tImp = sum tImps
 
-  when (verbosityGT flags 4) $
-    (liftIO $ putStrLn $ "desugared:\n" ++ showTModule showLDefs dmdl)
+  when (verbosityGT flags 4) $ do
+    when (not (null candidates)) $
+      liftIO $ putStrLn $ "static NanoPrelude selections: " ++ show (length rules) ++
+                         "/" ++ show (length candidates)
+    liftIO $ putStrLn $ "desugared:\n" ++ showTModule showLDefs (setBindings dmdl desugared)
   when (verbosityGT flags 0) $
     putStrLnInd $ "importing done " ++ showIdent mn ++ ", " ++ show tThis ++
             "ms (" ++ show tParse ++ " + " ++ show tTCDesug ++ " + " ++ show tAbstract ++ ")"
@@ -304,6 +329,164 @@ compileModule flags wrapRoot impt mn pathfn file = do
     ImpBoot   -> return ()
 
   return (cmdl, syms, tThis + tImp)
+
+-- Resolve a known selector applied to a known dictionary, using the actual
+-- compiled definitions (including imported/cached modules).  The only
+-- reductions performed here are finite, fuel-bounded ESC applications and
+-- global indirections.  No arithmetic or user-program evaluation is done.
+-- A failed attempt simply leaves ordinary dictionary passing intact.
+--
+-- A static primitive becomes a literal; a static non-primitive function
+-- gets a shared, compiler-generated helper.  Never copy a reducible capture
+-- into a new closure.  Superclass evidence may become another known dict.
+nanoMethodRules :: IdentModule -> M.Map Exp -> [(Ident, Ident)]
+                -> ([((Ident, Ident), Expr)], [LDef])
+nanoMethodRules mn defs candidates = (map fst selected, concatMap snd selected)
+  where
+    dicts = nub (map snd candidates)
+    selected = mapMaybe one (zip [0::Int ..] candidates)
+    one (n, key@(sel, d)) = do
+      value <- reduce 128 (App (Var sel) (Var d))
+      case value of
+        Var i | i `elem` dicts -> return ((key, EVar i), [])
+        Lit (LPrim op) -> return ((key, ELit noSLoc (LPrim op)), [])
+        Esc 1 (Arg 0) -> return ((key, ELit noSLoc (LPrim "I")), [])
+        _ | staticFunction value ->
+              let helper = qualIdent mn (mkIdent ("$ourosNumeric$" ++ show n))
+              in return ((key, EVar helper), [(helper, value)])
+          | otherwise -> Nothing
+
+    reduce :: Int -> Exp -> Maybe Exp
+    reduce fuel e
+      | fuel <= 0 = Nothing
+      | otherwise = case spine e of
+          (Var i, []) | i `elem` dicts -> Just e
+          (Var i, as) -> do
+            body <- M.lookup i defs
+            reduce (fuel - 1) (apps body as)
+          (Sc ar p is, as) -> reduce (fuel - 1) (apps (scToEsc (Sc ar p is)) as)
+          (Esc ar body, as)
+            | ar < 0 -> Nothing
+            | length as >= ar ->
+                let (actual, rest) = splitAt ar as
+                    inst (Arg j) = actual !! j
+                    inst x = x
+                in if all (\j -> j >= 0 && j < ar) (pullout body)
+                     then reduce (fuel - 1) (apps (mapExpOnArg inst body) rest)
+                     else Nothing
+            | otherwise -> Just e
+          (Lit (LPrim _), as) | null as || cheapPap e -> Just e
+          _ -> Nothing
+
+    staticFunction e = all (elem '.' . unIdent) (freeVars e) &&
+      case spine e of
+        (Esc ar _, as) -> length as < ar && all staticCapture as
+        _ -> cheapPap e
+    staticCapture (Var _) = True
+    staticCapture (Lit _) = True
+    staticCapture (Esc _ _) = True
+    -- A known PAP of atoms is already in WHNF: sharing its application
+    -- cell is not sharing a computation.  Reuse the backend's existing
+    -- conservative test, including its exclusions for seq, Y and I/O.
+    staticCapture e = cheapPap e
+
+-- Type checking introduces local, zero-argument evidence bindings named
+-- dict$N.  Propagate only evidence that demonstrably denotes a concrete
+-- instance; dictionary parameters (adict$N) and general user lets are not
+-- specialised.  Rewriting the checked tree keeps evidence out of Scott
+-- case-arm argument lists and is independent of ESC abstraction policy.
+specialiseNanoMethods :: [((Ident, Ident), Expr)] -> [EDef] -> [EDef]
+specialiseNanoMethods rules = map (def M.empty)
+  where
+    dicts = nub [d | ((_, d), _) <- rules]
+    hide env ids = foldr M.delete env ids
+    evidence env e = case e of
+      EVar i -> case M.lookup i env of
+        Just d -> Just d
+        Nothing | i `elem` dicts -> Just i
+                | otherwise -> Nothing
+      EApp (EVar sel) a -> do
+        d <- evidence env a
+        case lookup (sel, d) rules of
+          Just (EVar d') | d' `elem` dicts -> Just d'
+          _ -> Nothing
+      _ -> Nothing
+
+    -- Local bindings are recursive, so resolve chains of evidence aliases
+    -- to a fixed point.  Each pass adds a binding or terminates; no cycles
+    -- of unknown evidence can be accidentally treated as concrete.
+    bindEnv env bs = close (hide env (getBindsVars bs))
+      where
+        aliases = [(i, e) | Fcn i [Eqn [] (EAlts [([], e)] [])] <- bs,
+                            "dict$" `isPrefixOf` unIdent i]
+        add m (i, e) = case M.lookup i m of
+          Just _ -> m
+          Nothing -> case evidence m e of
+            Just d -> M.insert i d m
+            Nothing -> m
+        close m = let m' = foldl add m aliases
+                  in if M.size m' == M.size m then m' else close m'
+
+    def env (Fcn i qs) = Fcn i (map (eqn env) qs)
+    def env (PatBind p e) = PatBind (pat env p) (expr env e)
+    def _ d = d
+    eqn env (Eqn ps as) =
+      Eqn (map (pat env) ps) (alts (hide env (concatMap patVars ps)) as)
+    alts env (EAlts as bs) =
+      let env' = bindEnv env bs
+      in EAlts (map (alt env') as) (map (def env') bs)
+    alt env (ss, e) = let (env', ss') = stmts env ss in (ss', expr env' e)
+    stmts env [] = (env, [])
+    stmts env (s:ss) =
+      let (env', s') = case s of
+            SBind p e -> (hide env (patVars p), SBind (pat env p) (expr env e))
+            SThen e -> (env, SThen (expr env e))
+            SLet bs -> let en = bindEnv env bs in (en, SLet (map (def en) bs))
+          (end, ss') = stmts env' ss
+      in (end, s':ss')
+    arm env (p, as) = (pat env p, alts (hide env (patVars p)) as)
+    pat env p = case p of
+      EViewPat e q -> EViewPat (expr env e) (pat env q)
+      EApp f a -> EApp (pat env f) (pat env a)
+      EAt i q -> EAt i (pat env q)
+      ELazy b q -> ELazy b (pat env q)
+      ETuple ps -> ETuple (map (pat env) ps)
+      EListish (LList ps) -> EListish (LList (map (pat env) ps))
+      EOr ps -> EOr (map (pat env) ps)
+      EParen q -> EParen (pat env q)
+      ESign q t -> ESign (pat env q) t
+      _ -> p
+
+    expr env e = case e of
+      EVar i -> maybe e EVar (M.lookup i env)
+      EApp f a -> apply (expr env f) (expr env a)
+      ELam loc qs -> ELam loc (map (eqn env) qs)
+      ECase a as -> ECase (expr env a) (map (arm env) as)
+      ELet bs a -> let env' = bindEnv env bs
+                   in ELet (map (def env') bs) (expr env' a)
+      EIf c t f -> EIf (expr env c) (expr env t) (expr env f)
+      EMultiIf as -> EMultiIf (alts env as)
+      ETuple es -> ETuple (map (expr env) es)
+      EListish (LList es) -> EListish (LList (map (expr env) es))
+      EListish (LCompr a ss) -> let (env', ss') = stmts env ss
+                               in EListish (LCompr (expr env' a) ss')
+      EListish (LFrom a) -> EListish (LFrom (expr env a))
+      EListish (LFromTo a b) -> EListish (LFromTo (expr env a) (expr env b))
+      EListish (LFromThen a b) -> EListish (LFromThen (expr env a) (expr env b))
+      EListish (LFromThenTo a b c) -> EListish (LFromThenTo (expr env a) (expr env b) (expr env c))
+      EDo m ss -> EDo m (snd (stmts env ss))
+      EParen a -> EParen (expr env a)
+      ESign a t -> ESign (expr env a) t
+      EUpdate a fs -> EUpdate (expr env a) (map (field env) fs)
+      _ -> e
+    field env (EField is e) = EField is (expr env e)
+    field _ f = f
+
+    apply (EVar sel) (EVar d) | Just replacement <- lookup (sel, d) rules = replacement
+    -- Eliminate the identity fromInt method for Int, including literals
+    -- whose type was fixed only when constraint solving finished.
+    apply (ELit _ (LPrim "I")) a = a
+    apply f a = EApp f a
 
 addPreludeImport :: EModule -> EModule
 addPreludeImport (EModule mn es ds) =

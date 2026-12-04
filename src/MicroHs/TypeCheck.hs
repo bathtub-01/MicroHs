@@ -9,6 +9,7 @@ module MicroHs.TypeCheck(
   impossible, impossibleShow,
   mkClassConstructor,
   mkSuperSel,
+  nanoConcreteMethods,
   setBindings,
   boolPrefix,
   listPrefix,
@@ -181,6 +182,22 @@ mergeGlobTables g1 g2 =
                gDataTable = M.merge (gDataTable g1) (gDataTable g2),
                gClassTable = M.merge (gClassTable g1) (gClassTable g2),
                gInstInfo = M.mergeWith mergeInstInfo (gInstInfo g1) (gInstInfo g2) }
+
+-- Obtain exact selector/evidence pairs from the type checker's instance
+-- table.  Do not guess instance names or infer a type from an opcode.
+-- Only the context-free atomic Int/FloatW instances of NanoPrelude qualify.
+-- Float is a synonym for FloatW and has already been expanded here.
+nanoConcreteMethods :: GlobTables -> [(Ident, Ident)]
+nanoConcreteMethods globs =
+  [ (sel, d)
+  | cls <- map mkIdent ["NanoPrelude.Num", "NanoPrelude.Eq", "NanoPrelude.Ord"]
+  , Just (ClassInfo _ supers _ methods _) <- [M.lookup cls (gClassTable globs)]
+  , Just (InstInfo atoms _ _) <- [M.lookup cls (gInstInfo globs)]
+  , ty <- [identInt, identFloatW]
+  , Just (EVar d) <- [M.lookup ty atoms]
+  , sel <- map (qualIdent (qualOf cls)) methods ++
+           [mkSuperSel cls j | j <- [1 .. length supers]]
+  ]
 
 type Symbols = (SymTab, SymTab)
 

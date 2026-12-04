@@ -20,6 +20,7 @@ mss :: [Int] -> Int
 mss xs = maximum (map sum (segments xs))
 
 -- Small main
+main :: Int
 main = mss [(0-20)..20]
 
 {-

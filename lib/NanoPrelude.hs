@@ -137,13 +137,6 @@ instance Ord FloatW where
   (>) = primitive "f>"
   (>=) = primitive "f>="
 
--- / on Int intentionally has the same semantics as the Ouros div primitive.
-div :: Int -> Int -> Int
-div = primitive "div"
-
-mod :: Int -> Int -> Int
-mod = primitive "mod"
-
 min :: Ord a => a -> a -> a
 min x y = if x <= y then x else y
 
@@ -153,9 +146,15 @@ max x y = if x <= y then y else x
 abs :: (Num a, Ord a) => a -> a
 abs n = if 0 <= n then n else negate n
 
--- div x y = case divMod x y of (d, m) -> d
+-- div :: Int -> Int -> Int
+-- div = primitive "div"
 
--- mod x y = case divMod x y of (d, m) -> m
+-- mod :: Int -> Int -> Int
+-- mod = primitive "mod"
+
+div x y = case divMod x y of (d, m) -> d
+
+mod x y = case divMod x y of (d, m) -> m
 
 divMod :: Int -> Int -> (Int, Int)
 divMod x y = let  y2 = y + y in
@@ -242,7 +241,8 @@ length =
     rec acc (n:ns) = rec (acc+1) ns
   in rec 0
 
-sum :: Num a => [a] -> a
+-- sum :: Num a => [a] -> a
+sum :: [Int] -> Int
 sum = foldr (+) 0
 -- sum = foldl' (+) 0 
 
@@ -263,7 +263,8 @@ any :: forall a . (a -> Bool) -> [a] -> Bool
 any p []       = False
 any p (x : xs) = (p x) || (any p xs)
 
-elem :: Eq a => a -> [a] -> Bool
+-- elem :: Eq a => a -> [a] -> Bool
+elem :: Int -> [Int] -> Bool
 elem x []       = False
 elem x (y : ys) =
   if x == y
@@ -314,7 +315,8 @@ scanr1 f = rec
 and []       = True
 and (b : bs) = if b then and bs else False
 
-lookup :: Eq a => a -> [(a, b)] -> Maybe b
+-- lookup :: Eq a => a -> [(a, b)] -> Maybe b
+lookup :: Int -> [(Int, b)] -> Maybe b
 lookup a [] = Nothing
 lookup a ((b, c) : rest) =
   if a == b
