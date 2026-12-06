@@ -122,7 +122,7 @@ codeGen (mainName, ds) =
     -- Some imports may come from cache; eliminate the synthetic exception
     -- dependency on the final combined graph before dead-code elimination.
     ourosDefs = [ (i, lowerOurosPatternFailures e) | (i, e) <- ds ]
-    removed = rejectForeignImports (deadRemove (mainName, ourosDefs))
+    removed = rejectForeignImports (deadRemove (mainName, resolveAliases ourosDefs))
     absorbed = absorbSingleton removed
     -- Recheck the complete record after the backend rewrite.
     (heap, comb) = extractCombs (validateOurosArgs absorbed)
@@ -231,6 +231,25 @@ rejectForeignImports ds =
     foreignImports (Lam _ body) = foreignImports body
     foreignImports (Esc _ body) = foreignImports body
     foreignImports _ = []
+
+-- Shortcut acyclic global alias chains without copying their target Apps.
+-- A cyclic or unresolved chain is left unchanged.  This also rewrites ROM
+-- references; address zero is still allocated by numberFuns for main.
+resolveAliases :: [LDef] -> [LDef]
+resolveAliases ds = [(i, walk e) | (i, e) <- ds]
+  where
+    defs = M.fromList ds
+    aliases = M.fromList [(i, Var (fromMaybe i (resolve [] i))) | (i, Var _) <- ds]
+    resolve seen i
+      | i `elem` seen = Nothing
+      | otherwise = case M.lookup i defs of
+          Just (Var j) -> resolve (i:seen) j
+          Just _ -> Just i
+          Nothing -> Nothing
+    walk e@(Var i) = fromMaybe e (M.lookup i aliases)
+    walk (App f a) = App (walk f) (walk a)
+    walk (Esc ar b) = Esc ar (walk b)
+    walk e = e
 
 -- Mark each binding before walking its dependencies, including recursive
 -- definitions.  The difference list preserves root-first traversal order.

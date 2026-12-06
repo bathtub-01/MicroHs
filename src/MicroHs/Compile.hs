@@ -57,11 +57,11 @@ mhsVersion = showVersion version
 -- separate.  Invalidate pre-optimisation Ouros cache entries.
 mhsCacheName :: Flags -> FilePath
 mhsCacheName flags
-  | isOurosRomOutput flags = ".mhscache-esc-ouros-dict-v1" ++
-      (if fullLaziness flags then "-full-laziness" else "-compact") ++
+  | isOurosRomOutput flags = ".mhscache-esc-cut-ouros-dict-v2" ++
+      (if fullLaziness flags then "-full-laziness" else "-compact-v3") ++
       (if useTicks flags then "-ticks" else "")
-  | fullLaziness flags = ".mhscache-esc-full-laziness"
-  | otherwise          = ".mhscache-esc-compact"
+  | fullLaziness flags = ".mhscache-esc-cut-full-laziness"
+  | otherwise          = ".mhscache-esc-cut-compact-v3"
 
 type Time = Int
 
@@ -263,7 +263,10 @@ compileModule flags wrapRoot impt mn pathfn file = do
     forOuros e = if isOurosRomOutput flags
                     then lowerStrings (lowerOurosPatternFailures e)
                     else e
-    abstractEsc = if fullLaziness flags then compileEscFullLazy else compileEsc
+    arities = M.fromList [(i, ar) | (i, e) <- tBindingsOf raw ++
+                          concatMap tBindingsOf (cachedModules cash),
+                          Just ar <- [knownArity e]]
+    abstractEsc = compileEscWithArities (fullLaziness flags) arities
     candidates = if isOurosRomOutput flags && not (useTicks flags)
                    then nanoConcreteMethods glob' else []
     -- Imported selectors/instances are already in ESC form.  Only build
