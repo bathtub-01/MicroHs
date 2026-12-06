@@ -1,59 +1,37 @@
--- Multi-binder, sharing-aware expression covering for Ouros ESCs.
+-- Bottom-up bracket abstraction for Ouros extended structured combinators.
 module MicroHs.AbstractESC(
-  compileEsc, compileEscCompact, compileEscFullLazy, compileEscWithArities, knownArity,
-  scToEsc, fitsEsc, pullout, mapExpOnArg, mapExpOnArgInt, cheapPap,
+  compileEsc, compileEscCompact, compileEscFullLazy,
+  scToEsc, fitsEsc, fitsRecord, pullout, mapExpOnArg, mapExpOnArgInt, cheapPap,
   ) where
 import Prelude(); import MHSPrelude
 import MicroHs.Ident
 import MicroHs.Exp
 import MicroHs.Expr(Lit(..))
 import Data.List
-import qualified MicroHs.IdentMap as M
 
--- Compact is the default: do not split a source lambda group solely
--- for sharing. Free applications outside the whole group can still be
--- captured; sharing across partial applications can be lost.
--- PreserveFree retains every maximal free application.
-data Policy = PreserveFree | Compact
+data Policy = Compact | PreserveFree
 
 compileEsc, compileEscCompact, compileEscFullLazy :: Exp -> Exp
 compileEsc = compileEscCompact
-compileEscCompact = compileWith Compact M.empty
-compileEscFullLazy = compileWith PreserveFree M.empty
+compileEscCompact = compileWith Compact
+compileEscFullLazy = compileWith PreserveFree
 
-compileEscWithArities :: Bool -> M.Map Int -> Exp -> Exp
-compileEscWithArities full = compileWith (if full then PreserveFree else Compact)
-
--- Syntactically known function arity; do not guess through arbitrary Apps.
-knownArity :: Exp -> Maybe Int
-knownArity e@(Lam _ _) = Just (count e)
-  where count (Lam _ b) = 1 + count b
-        count _ = 0
-knownArity e = case spine e of
-  (Esc ar _, as) | length as < ar -> Just (ar - length as)
-  (Sc ar _ _, as) | length as < ar -> Just (ar - length as)
-  (Lit (LPrim op), as) | op `elem` binaryOps, length as < 2 -> Just (2 - length as)
-  _ -> Nothing
-
-compileWith :: Policy -> M.Map Int -> Exp -> Exp
-compileWith policy known = validate . finish . walk []
+compileWith :: Policy -> Exp -> Exp
+compileWith policy = validate . etaRewrite . walk . removeSKI
   where
-    finish = case policy of
-      Compact -> simplifyTemplates
-      PreserveFree -> id
-    walk env (App f a) = App (walk env f) (walk env a)
-    walk env (Lam x e) =
-      let (xs, b) = group [x] e
-      in abstractGroup policy known env xs (walk (env ++ xs) b)
-    walk _ sc@(Sc _ _ _) = scToEsc sc
-    walk _ (Lit (LPrim s)) =
-      case lookup s primitiveCombs of
-        Just sc -> scToEsc sc
-        Nothing -> Lit (LPrim s)
-    walk _ e = e
-    -- Stop at a shadowing binder, preserving the original lexical scope.
-    group xs (Lam x e) | x `notElem` xs = group (xs ++ [x]) e
-    group xs e = (xs, e)
+    walk (App f a) = App (walk f) (walk a)
+    walk (Lam x b) = abstract policy [] x b
+    walk e = e
+
+-- Keep the original primitive-to-SC mapping. SCs remain atomic during
+-- abstraction and are converted by CodeGen when necessary.
+removeSKI :: Exp -> Exp
+removeSKI (App f a) = App (removeSKI f) (removeSKI a)
+removeSKI (Lam x b) = Lam x (removeSKI b)
+removeSKI e@(Lit (LPrim op)) = case lookup op primitiveCombs of
+  Just sc -> sc
+  Nothing -> e
+removeSKI e = e
 
 -- These are the MicroHs combinator primitives, not the Ouros ALU ops.
 primitiveCombs :: [(String, Exp)]
@@ -80,315 +58,217 @@ primitiveCombs =
 
 scToEsc :: Exp -> Exp
 scToEsc (Sc ar pat is)
-  | ar >= 0 && ar <= 7 && all (\i -> i >= 0 && i < ar) is =
+  | ar >= 0 && ar <= 7 && length is == getHoles pat && all (\i -> i >= 0 && i < ar) is =
       Esc ar (fromPat pat is (map Arg [0..]))
 scToEsc e = error ("invalid structured combinator: " ++ show e)
 
--- The hardware limits are expressed directly in terms of the App layout.
--- A record has one spine and up to seven direct child Apps; no child may
--- have a child of its own.  Each App contains at most eight Atoms.
+-- The only hardware-specific test in the merge rules. The three limits
+-- are maximum arity, atoms per App, and direct child Apps (depth one).
 fitsEsc :: Int -> Exp -> Bool
-fitsEsc ar body =
-  ar >= 0 && ar <= 7 && all (\i -> i >= 0 && i < ar) (pullout body) &&
-  length args <= 7 && all fitsChild children
+fitsEsc = fitsRecord 7 8 7
+
+fitsRecord :: Int -> Int -> Int -> Int -> Exp -> Bool
+fitsRecord maxAr maxAtoms maxChildren ar b =
+  ar >= 0 && ar <= maxAr && all (\i -> i >= 0 && i < ar) (pullout b) &&
+  length as < maxAtoms && length children <= maxChildren && all fitsChild children
   where
-    (_, args) = spine body
-    children = filter isApp args
-    fitsChild e = let (_, as) = spine e
-                  in length as <= 7 && all (not . isApp) as
+    (_, as) = spine b
+    children = filter isApp as
+    fitsChild e = let (_, args) = spine e
+                  in length args < maxAtoms && all (not . isApp) args
 
 isApp :: Exp -> Bool
 isApp (App _ _) = True
 isApp _ = False
 
--- A lambda group is compiled in stages.  A stage is a set of consecutive
--- binders with no required sharing boundary between them.  The body is
--- lambda-free, but can contain closures from nested lambda groups.
-abstractGroup :: Policy -> M.Map Int -> [Ident] -> [Ident] -> Exp -> Exp
-abstractGroup _ _ _ [] e = e
-abstractGroup policy known outer xs e
-  -- Eta is deliberately extensional (as in the original SC compiler).
-  | App f (Var v) <- e, v == last xs, v `notElem` freeVars f =
-      abstractGroup policy known outer (init xs) f
-  | boundary > 0 = split boundary
-  | length xs > 7 = split 7
-  | Just result <- promote env xs e = result
-  | validRoot n whole = close n whole
-  | not (null candidates) = close n (head (sortBy (\a b -> compare (rank n a) (rank n b)) candidates))
-  | n > 1 = split (n - 1)
-  | otherwise = error ("Ouros: no legal expression cut: " ++ show e)
+-- An underapplied ESC: first n formals are captures, formal n is the
+-- current binder, and later formals are residual parameters of an inner
+-- lambda. Compact supports non-unary forms; PreserveFree uses unary forms.
+data Fragment = Fragment Int Exp [Exp]
+data Abstracted = Free Exp | Open Fragment
+
+emit :: Fragment -> Exp
+emit (Fragment ar b as) = apps (Esc ar b) as
+
+unary :: Fragment -> Bool
+unary (Fragment ar _ as) = ar == length as + 1
+
+unused :: Fragment -> Bool
+unused (Fragment _ b as) = length as `notElem` pullout b
+
+-- The original Compact base cases. Global names and literals are embedded;
+-- outer locals stay visible to their own abstraction as supplied captures.
+abstract :: Policy -> [Ident] -> Ident -> Exp -> Exp
+abstract policy outer x = emit . materialise outer . build
   where
-    n = length xs
-    env = Env policy known outer xs
-    boundary = case policy of
-      Compact -> 0
-      PreserveFree -> sharingBoundary env e
-    split i = abstractGroup policy known outer (take i xs)
-                (abstractGroup policy known (outer ++ take i xs) (drop i xs) e)
-    whole = direct env False e
-    candidates = filter (validRoot n) (cover env False e ++ contextCuts env e)
+    build (Var y) | x == y = Open (Fragment 1 (Arg 0) [])
+    build (App f a) = combine policy outer (build f) (build a)
+    build (Lam y b) = build (argReorder policy x (etaRewrite (abstract policy (x:outer) y b)))
+    build e = case policy of
+      PreserveFree -> Free e
+      Compact -> Open (compactAtom outer e)
 
--- Only the outer locals need capture slots.  Global names can be emitted
--- directly as ROM atoms (CodeGen already supports global ROM references).
--- Known arities are used only for names not shadowed by a local binder.
-data Env = Env Policy (M.Map Int) [Ident] [Ident]
+constantFragment :: [Ident] -> Exp -> Fragment
+constantFragment outer e@(Var y) | y `elem` outer = Fragment 2 (Arg 0) [e]
+constantFragment _ e@(App _ _) = Fragment 2 (Arg 0) [e]
+constantFragment _ e = Fragment 1 e []
 
-binders :: Env -> [Ident]
-binders (Env _ _ _ xs) = xs
+compactAtom :: [Ident] -> Exp -> Fragment
+compactAtom outer e@(Esc ar b)
+  | fitsEsc (ar+1) shifted = Fragment (ar+1) shifted []
+  | otherwise = constantFragment outer e
+  where shifted = mapExpOnArgInt (+1) b
+compactAtom outer e = constantFragment outer e
 
-locals :: Env -> [Ident]
-locals (Env _ _ outer xs) = outer ++ xs
+materialise :: [Ident] -> Abstracted -> Fragment
+materialise outer (Free e) = constantFragment outer e
+materialise _ (Open f) = f
 
-level :: Env -> Exp -> Int
-level env e = maximum (0 : [i | (x, i) <- zip (binders env) [1..], x `elem` vs])
-  where vs = freeVars e
+-- S (K f) (K a) = K (f a), before absorption, in FullLazy only.
+-- Delay materialising K until the maximal binder-free App is known.
+combine :: Policy -> [Ident] -> Abstracted -> Abstracted -> Abstracted
+combine PreserveFree _ (Free f) (Free a) = Free (App f a)
+combine _ outer f a = Open (combineFragments (materialise outer f) (materialise outer a))
 
--- Within a stage Compact still captures useful free argument thunks,
--- but permits reconstruction of function-spine prefixes and known PAPs.
--- Only PreserveFree uses sharingBoundary to split a source lambda group.
--- A stage boundary concerns construction, not eager evaluation.
-protect :: Env -> Bool -> Exp -> Bool
-protect (Env PreserveFree _ _ _) _ _ = True
-protect env inHead e = not inHead && not (cheapIn env e)
-
-sharingBoundary :: Env -> Exp -> Int
-sharingBoundary env = go False
+-- The three original strategies: absorb, extend, add. No partitioning or
+-- alternative frontier. Construct the candidate then check the actual
+-- record rather than predicting its shape with separate depth conditions.
+combineFragments :: Fragment -> Fragment -> Fragment
+combineFragments f a = choose [absorb f a, extend f a]
   where
-    n = length (binders env)
-    go inHead e@(App f a)
-      | l > 0 && l < n && protect env inHead e = l
-      | otherwise = max (go True f) (go False a)
-      where l = level env e
-    go _ _ = 0
+    choose (Just c@(Fragment ar b _):cs)
+      | fitsEsc ar b = c
+      | otherwise = choose cs
+    choose (Nothing:cs) = choose cs
+    choose [] = addition f a
 
-cheapIn :: Env -> Exp -> Bool
-cheapIn env@(Env _ known _ _) e = cheapPap e ||
-  case spine e of
-    (Var v, as) | v `notElem` locals env, Just ar <- M.lookup v known ->
-      not (null as) && length as < ar && all (not . isApp) as
-    _ -> False
-
--- A tile has a body, its external captures, and an estimate of additional
--- template invocations along the fully-demanded path.  Arg 0..n-1 are
--- stage binders; the capture slots follow them.  Embedded ESC indices
--- are lexical and are never rewritten by the enclosing tile.
-data Tile = Tile [Exp] Exp Int
-
-bodyOf :: Tile -> Exp
-bodyOf (Tile _ b _) = b
-
-capturesOf :: Tile -> [Exp]
-capturesOf (Tile cs _ _) = cs
-
-extraOf :: Tile -> Int
-extraOf (Tile _ _ k) = k
-
-atom :: Env -> Exp -> Tile
-atom env e@(Var v) =
-  case elemIndex v (binders env) of
-    Just i -> Tile [] (Arg i) 0
-    Nothing | v `elem` locals env -> capture env e
-            | otherwise -> Tile [] e 0
-atom env e
-  | any (`elem` locals env) (freeVars e) =
-      error ("Ouros: local variable hidden in template: " ++ show e)
-  | otherwise = Tile [] e 0
-
-capture :: Env -> Exp -> Tile
-capture env e = Tile [e] (Arg (length (binders env))) 0
-
--- Add a capture, sharing variable references but never merging distinct
--- application occurrences (this is not common-subexpression elimination).
-addCapture :: [Exp] -> Exp -> ([Exp], Int)
-addCapture cs e@(Var _) = case elemIndex e cs of
-  Just i -> (cs, i)
-  Nothing -> (cs ++ [e], length cs)
-addCapture cs e = (cs ++ [e], length cs)
-
-mergeCaptures :: Int -> [Exp] -> [Exp] -> ([Exp], Int -> Int)
-mergeCaptures n left right = (cs, redirect)
+-- Absorption: two unary fragments form an application. A non-unary left
+-- consumes its next residual formal by substituting the right body. A
+-- non-unary right denotes a function value, not a unary template.
+absorb :: Fragment -> Fragment -> Maybe Fragment
+absorb f@(Fragment ar b fs) a@(Fragment _ d as)
+  | not (unary a) = Nothing
+  | unary f = Just (Fragment (n+m+1) (App left right) captures)
+  | not (isApp right) || length (filter (== n+1) (pullout b)) <= 1 =
+      Just (Fragment (ar+m-1) (mapExpOnArg substitute b) captures)
+  | otherwise = Nothing
   where
-    (cs, slots) = foldl add (left, []) right
-    add (acc, is) e = let (acc', i) = addCapture acc e
-                       in (acc', is ++ [i])
-    redirect i | i < n = i
-               | otherwise = n + slots !! (i - n)
+    n = length fs
+    m = length as
+    captures = fs ++ as
+    x = n+m
+    left = mapExpOnArgInt (\i -> if i == n then x else i) b
+    right = mapExpOnArgInt (+n) d
+    substitute (Arg i)
+      | i < n = Arg i
+      | i == n = Arg x
+      | i == n+1 = right
+      | otherwise = Arg (i+m-1)
+    substitute e = e
 
-join :: Int -> Tile -> Tile -> Tile
-join n (Tile cs f k) (Tile ds a j) =
-  Tile captures (App f (mapExpOnArgInt redirect a)) (k+j)
-  where (captures, redirect) = mergeCaptures n cs ds
-
--- The maximal free expression is a capture, unless Compact explicitly
--- permits rebuilding it.  Direct construction requires no intermediate
--- unary abstraction or fusion.
-direct :: Env -> Bool -> Exp -> Tile
-direct env inHead e@(App f a)
-  | level env e == 0 && protect env inHead e = capture env e
-  | otherwise = join (length (binders env)) (direct env True f) (direct env False a)
-direct env _ e = atom env e
-
-usedSlots :: Int -> Tile -> [Int]
-usedSlots n t = [i | i <- [0..n-1], i `elem` pullout (bodyOf t)]
-
--- Compact the live binder interface for a cut-out helper, not for a
--- source lambda group: the latter must retain its unused formal args.
-reindex :: Int -> [Int] -> Tile -> Exp
-reindex n used (Tile cs b _) = mapExpOnArgInt redirect b
+-- Extension: keep the left template and preserve the right as a value
+-- or auxiliary function. Do not forward x to an unused right fragment.
+-- For a non-unary left, consume one residual formal instead of appending.
+extend :: Fragment -> Fragment -> Maybe Fragment
+extend f@(Fragment ar b fs) a
+  | unary f = Just (Fragment (ar+1) (App left argument) captures)
+  | not (isApp argument) || length (filter (== n+1) (pullout b)) <= 1 =
+      Just (Fragment ar (mapExpOnArg substitute b) captures)
+  | otherwise = Nothing
   where
-    redirect i | i >= n = i - n
-               | otherwise = length cs + case elemIndex i used of
-                   Just j -> j
-                   Nothing -> error "Ouros: missing live binder"
+    n = length fs
+    captures = fs ++ [if unused a then discard a else etaRewrite (emit a)]
+    argument = if unused a then Arg n else App (Arg n) (Arg (n+1))
+    left = mapExpOnArgInt (\i -> if i == n then n+1 else i) b
+    substitute (Arg i)
+      | i == n = Arg (n+1)
+      | i == n+1 = argument
+      | otherwise = Arg i
+    substitute e = e
 
-validRoot :: Int -> Tile -> Bool
-validRoot n t = fitsEsc (n + length (capturesOf t)) (reindex n [0..n-1] t)
+-- Addition: classical K/B/C/S. These templates always fit Ouros. Unused
+-- binders are removed before passing either preserved expression onward.
+addition :: Fragment -> Fragment -> Fragment
+addition f a = case (unused f, unused a) of
+  (True, True) -> Fragment 2 (Arg 0) [App (discard f) (discard a)]
+  (True, False) -> Fragment 3 (App (Arg 0) (App (Arg 1) (Arg 2))) [discard f, opaque a]
+  (False, True) -> Fragment 3 (app2 (Arg 0) (Arg 2) (Arg 1)) [opaque f, discard a]
+  (False, False) -> Fragment 3 (App (App (Arg 0) (Arg 2)) (App (Arg 1) (Arg 2))) [opaque f, opaque a]
+  where opaque = etaRewrite . emit
 
-validTile :: Int -> Tile -> Bool
-validTile n t = fitsEsc (length used + length (capturesOf t)) (reindex n used t)
-  where used = usedSlots n t
-
-closeWith :: Int -> [Int] -> Tile -> Exp
-closeWith n used t = apps (Esc (length used + length cs) (reindex n used t)) cs
-  where cs = capturesOf t
-
-close :: Int -> Tile -> Exp
-close n = closeWith n [0..n-1]
-
--- Subtree cut: compile the child as a closure, and pass only its live
--- binders when invoking it.  The old extension/addition rules correspond
--- to taking one/both of these cuts in the unary case.
-opaque :: Env -> Tile -> Tile
-opaque env t = Tile cs (apps h (map Arg used)) (extraOf t + 1)
+-- Remove an unused current formal, shifting residual formals down.
+discard :: Fragment -> Exp
+discard f@(Fragment ar b as)
+  | unused f = etaRewrite (apps (Esc (ar-1) (mapExpOnArgInt shift b)) as)
+  | otherwise = error "Ouros: cannot discard a used formal"
   where
-    n = length (binders env)
-    used = usedSlots n t
-    helper = closeWith n used t
-    Tile cs h _ = case helper of
-      App _ _ -> capture env helper
-      _ -> atom env helper
+    n = length as
+    shift i | i < n = i
+            | i > n = i-1
+            | otherwise = error "Ouros: discarded formal in body"
 
--- Keep several competing interfaces rather than committing greedily to
--- the largest child.  A local estimate is intentionally simple; no
--- claim of global optimality or strictness analysis is made.
-rank :: Int -> Tile -> (Int, Int, Int, Int)
-rank _ t = (extraOf t, length children, length (capturesOf t), size (bodyOf t))
+-- Reorder supplied arguments so the captured outer binder is last. A
+-- direct index mapping replaces compress/refill and sentinel indices.
+-- Compact retains equal-argument compression. FullLazy only coalesces
+-- identical variables, not independent free application occurrences.
+argReorder :: Policy -> Ident -> Exp -> Exp
+argReorder policy x e = case spine e of
+  (Esc ar b, args@(_:_)) ->
+    let (supplied, rest) = splitAt ar args
+        (unique, slots) = foldl add ([], []) supplied
+        order = case elemIndex (Var x) unique of
+          Nothing -> [0..length unique-1]
+          Just i -> [j | j <- [0..length unique-1], j /= i] ++ [i]
+        ordered = map (unique !!) order
+        n = length supplied
+        m = length unique
+        redirect i | i >= n = i-n+m
+                   | otherwise = case elemIndex (slots !! i) order of
+                       Just j -> j
+                       Nothing -> error "Ouros: missing reordered argument"
+    in apps (Esc (ar-n+m) (mapExpOnArgInt redirect b)) (map (argReorder policy x) ordered ++ rest)
+  (h, args) -> apps h (map (argReorder policy x) args)
   where
-    children = filter isApp (snd (spine (bodyOf t)))
-    size (App f a) = 1 + size f + size a
-    size _ = 1
+    add (es, slots) a = case findIndex (same a) es of
+      Just i -> (es, slots ++ [i])
+      Nothing -> (es ++ [a], slots ++ [length es])
+    same a b = case policy of
+      Compact -> a == b
+      PreserveFree -> case a of
+        Var _ -> a == b
+        _ -> False
 
--- Distinct interfaces compete for a bounded frontier.  Keeping the
--- actual binder/capture sets avoids throwing out useful sharing choices.
-interface :: Int -> Tile -> (Int, [Int], [Int], [Exp])
-interface n t = (length as, map (length . snd . spine) (filter isApp as),
-                 usedSlots n t, capturesOf t)
-  where as = snd (spine (bodyOf t))
+-- Original extensional eta contraction and conservative compile-time
+-- reduction: saturated ESC, atomic actuals, no repeated formal. No
+-- global unfolding or post-covering search. Preserve nested Arg scopes.
+etaRewrite :: Exp -> Exp
+etaRewrite = etaApply . etaShrink
 
-frontier :: Int -> [Tile] -> [Tile]
-frontier n = take 6 . nubBy same . sortBy (\a b -> compare (rank n a) (rank n b)) . filter (validTile n)
-  where same a b = interface n a == interface n b
-
-cover :: Env -> Bool -> Exp -> [Tile]
-cover env inHead e@(App f a)
-  | level env e == 0 && protect env inHead e = [capture env e]
-  | otherwise = frontier n ([join n p q | p <- left, q <- right] ++ freeFallback)
+etaShrink :: Exp -> Exp
+etaShrink (App f a) = App (etaShrink f) (etaShrink a)
+etaShrink (Esc ar b) = shrink ar b
   where
-    n = length (binders env)
-    -- A long free prefix may not fit when reconstructed.  Keep its
-    -- original application as the fallback rather than manufacturing
-    -- an arity-zero helper or failing abstraction.
-    freeFallback = [capture env e | level env e == 0]
-    left = choices True f
-    right = choices False a
-    choices pos child = let ps = cover env pos child
-      in ps ++ [opaque env p | level env child > 0, p <- take 2 ps]
-cover env _ e = [atom env e]
+    shrink n (App f (Arg i)) | n > 0, i == n-1, i `notElem` pullout f = shrink (n-1) f
+    shrink n e = Esc n e
+etaShrink e = e
 
--- Context cut: remove a disjoint set of dependent application occurrences
--- from a body.  The surrounding context becomes a function of the holes
--- and of any remaining live stage binders.  A producer constructs the
--- cut subexpressions and invokes that continuation.  Both are ordinary
--- ESCs, and neither forces a cut expression.
-type Path = [Bool] -- False = function, True = argument
+etaApply :: Exp -> Exp
+etaApply e = case spine e of
+  (Esc ar b, args)
+    | ar == 0 -> etaApply (apps b (map etaApply args))
+    | length args >= ar, all (not . isApp) actual, noDuplicates (pullout b) ->
+        etaApply (apps (mapExpOnArg subst b) rest)
+    | otherwise -> apps (Esc ar b) args'
+    where
+      args' = map etaApply args
+      (actual, rest) = splitAt ar args'
+      subst (Arg i) = actual !! i
+      subst a = a
+  (h, args) -> apps h (map etaApply args)
 
-contextCuts :: Env -> Exp -> [Tile]
-contextCuts env@(Env policy known outer xs) e =
-  [ Tile cs b 1
-  | paths <- pathSets, disjoint paths
-  , let holes = take (length paths) fresh
-        (ctx, pieces) = removeCuts (zip paths holes) e
-        remaining = filter (`elem` freeVars ctx) xs
-        ctxXs = remaining ++ holes
-        ctxEnv = Env policy known outer ctxXs
-        ct = direct ctxEnv False ctx
-  , length ctxXs <= 7, validRoot (length ctxXs) ct
-  , let k = close (length ctxXs) ct
-        producer = apps k (map Var remaining ++ pieces)
-        pt@(Tile cs b _) = direct env False producer
-  , validRoot (length xs) pt
-  ]
-  where
-    -- Bounded search: ten candidate occurrences, at most three holes,
-    -- at most 80 sets.  Avoid large-body repeated scans altogether.
-    paths0 = if treeSize e > 96 then [] else take 10 (collect [] e)
-    collect p t@(App f a) =
-      (if not (null p) && level env t > 0 then [p] else []) ++
-      collect (p ++ [True]) a ++ collect (p ++ [False]) f
-    collect _ _ = []
-    pathSets = take 80 (concatMap (`subsets` paths0) [1,2,3])
-    subsets 0 _ = [[]]
-    subsets _ [] = []
-    subsets k (p:ps) = map (p:) (subsets (k-1) ps) ++ subsets k ps
-    disjoint [] = True
-    disjoint (p:ps) = all (\q -> not (p `isPrefixOf` q || q `isPrefixOf` p)) ps && disjoint ps
-    occupied = allVarsExp e ++ locals env
-    fresh = filter (`notElem` occupied) [mkIdent ("$escCut$" ++ show i) | i <- [0::Int ..]]
-    treeSize (App f a) = 1 + treeSize f + treeSize a
-    treeSize _ = 1 :: Int
-
-removeCuts :: [(Path, Ident)] -> Exp -> (Exp, [Exp])
-removeCuts cuts e = (go [] e, map (\(p, _) -> at p e) cuts)
-  where
-    go p t = case lookup p cuts of
-      Just h -> Var h
-      Nothing -> case t of
-        App f a -> App (go (p ++ [False]) f) (go (p ++ [True]) a)
-        _ -> t
-    at [] t = t
-    at (False:p) (App f _) = at p f
-    at (True:p) (App _ a) = at p a
-    at _ _ = error "Ouros: invalid expression cut"
-
--- Fuse a statically underapplied ESC across an adjacent stage if doing so
--- does not rebuild a protected captured application.  Also inserts unused
--- binders into a PAP, replacing the old K-wrapping constant case.
-promote :: Env -> [Ident] -> Exp -> Maybe Exp
-promote env xs e = case spine e of
-  (Esc ar b, as)
-    | length as < ar, all eligible as,
-      not (any (`elem` locals env) (freeVars b)) ->
-        let (cs, actuals) = foldl place ([], []) as
-            nc = length cs
-            residual = ar - length as
-            ar' = nc + n + residual
-            shift i | i < n = nc + i
-                    | otherwise = i - n
-            subst (Arg i)
-              | i < length as = mapExpOnArgInt shift (actuals !! i)
-              | otherwise = Arg (nc + n + i - length as)
-            subst t = t
-            b' = mapExpOnArg subst b
-        in if fitsEsc ar' b' then Just (apps (Esc ar' b') cs) else Nothing
-  _ -> Nothing
-  where
-    n = length xs
-    eligible a = not (isApp a) || level env a == 0 ||
-      case env of Env Compact _ _ _ -> cheapIn env a; _ -> False
-    place (cs, actuals) a =
-      let Tile ds t _ = if isApp a && level env a == 0 then capture env a else direct env False a
-          (cs', redirect) = mergeCaptures n cs ds
-      in (cs', actuals ++ [mapExpOnArgInt redirect t])
+noDuplicates :: [Int] -> Bool
+noDuplicates [] = True
+noDuplicates (i:is) = i `notElem` is && noDuplicates is
 
 -- Optional optimisation: statically known partial applications whose
 -- immediate arguments are atoms.  Unknown functions, saturated Apps,
@@ -397,6 +277,7 @@ cheapPap :: Exp -> Bool
 cheapPap e =
   case spine e of
     (Esc ar _, as) -> partial ar as
+    (Sc ar _ _, as) -> partial ar as
     (Lit (LPrim op), as) ->
       op `elem` binaryOps && partial 2 as
     _ -> False
@@ -406,56 +287,6 @@ cheapPap e =
 binaryOps :: [String]
 binaryOps = ["+", "-", "*", "div", "mod", "==", "/=", "<", "<=", ">", ">=",
                  "f+", "f-", "f*", "f/", "f==", "f/=", "f<", "f<=", "f>", "f>="]
-
--- Compact-only post-covering simplification.  Contract statically known
--- saturated ESCs inside a template, including an overapplied spine.  A
--- compound actual argument is represented by a single heap pointer at
--- runtime, so substituting it more than once could destroy sharing (or
--- duplicate effects).  An atomic Arg/Var, on the other hand, can be copied
--- without duplicating the graph to which it refers.
---
--- Never enter a nested ESC when substituting the enclosing ESC's Args.
--- Check the *entire* enclosing record after every candidate rewrite: a
--- locally legal replacement may make an enclosing child too deep or wide.
--- Keep heap-level applications and the FullLazy policy unchanged.  The
--- small per-record rewrite budget prevents unbounded compile-time reduction.
-simplifyTemplates :: Exp -> Exp
-simplifyTemplates (App f a) = App (simplifyTemplates f) (simplifyTemplates a)
-simplifyTemplates (Esc ar b) = Esc ar (simplifyBody ar 8 (simplifyTemplates b))
-simplifyTemplates e = e
-
-simplifyBody :: Int -> Int -> Exp -> Exp
-simplifyBody _ 0 b = b
-simplifyBody ar fuel b =
-  case [b' | b' <- contractions b, b' /= b, fitsEsc ar b'] of
-    b' : _ -> simplifyBody ar (fuel - 1) b'
-    [] -> b
-
--- One contraction at any application occurrence, root first.  Embedded
--- ESCs have their own argument scope and have already been simplified.
-contractions :: Exp -> [Exp]
-contractions e@(App f a) =
-  here ++ [App f' a | f' <- contractions f] ++
-          [App f a' | a' <- contractions a]
-  where
-    here = case reduceSaturated e of
-      Just e' -> [e']
-      Nothing -> []
-contractions _ = []
-
-reduceSaturated :: Exp -> Maybe Exp
-reduceSaturated e = case spine e of
-  (Esc ar b, as)
-    | ar > 0, length as >= ar, fitsEsc ar b,
-      all safe (zip [0..] actuals) ->
-        Just (apps (mapExpOnArg subst b) rest)
-    where
-      (actuals, rest) = splitAt ar as
-      indices = pullout b
-      safe (i, a) = not (isApp a) || length (filter (== i) indices) <= 1
-      subst (Arg i) = actuals !! i
-      subst t = t
-  _ -> Nothing
 
 -- Arg indices are local to a template.  In particular, do not descend into
 -- an embedded Esc when remapping the arguments of its enclosing Esc.
@@ -478,6 +309,9 @@ validate :: Exp -> Exp
 validate = walk False
   where
     walk inBody (App f a) = App (walk inBody f) (walk inBody a)
+    walk _ sc@(Sc _ _ _) = case scToEsc sc of
+      Esc ar b | fitsEsc ar b -> sc
+      _ -> error ("invalid Ouros SC record: " ++ show sc)
     walk _ e@(Lam _ _) = error ("Ouros: residual lambda: " ++ show e)
     walk _ e@(Esc ar bd)
       | fitsEsc ar bd = Esc ar (walk True bd)

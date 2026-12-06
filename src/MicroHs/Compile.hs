@@ -57,11 +57,11 @@ mhsVersion = showVersion version
 -- separate.  Invalidate pre-optimisation Ouros cache entries.
 mhsCacheName :: Flags -> FilePath
 mhsCacheName flags
-  | isOurosRomOutput flags = ".mhscache-esc-cut-ouros-dict-v2" ++
-      (if fullLaziness flags then "-full-laziness" else "-compact-v3") ++
+  | isOurosRomOutput flags = ".mhscache-esc-bottom-up-ouros-dict-v1" ++
+      (if fullLaziness flags then "-full-laziness" else "-compact") ++
       (if useTicks flags then "-ticks" else "")
-  | fullLaziness flags = ".mhscache-esc-cut-full-laziness"
-  | otherwise          = ".mhscache-esc-cut-compact-v3"
+  | fullLaziness flags = ".mhscache-esc-bottom-up-full-laziness-v1"
+  | otherwise          = ".mhscache-esc-bottom-up-compact-v1"
 
 type Time = Int
 
@@ -263,10 +263,7 @@ compileModule flags wrapRoot impt mn pathfn file = do
     forOuros e = if isOurosRomOutput flags
                     then lowerStrings (lowerOurosPatternFailures e)
                     else e
-    arities = M.fromList [(i, ar) | (i, e) <- tBindingsOf raw ++
-                          concatMap tBindingsOf (cachedModules cash),
-                          Just ar <- [knownArity e]]
-    abstractEsc = compileEscWithArities (fullLaziness flags) arities
+    abstractEsc = if fullLaziness flags then compileEscFullLazy else compileEsc
     candidates = if isOurosRomOutput flags && not (useTicks flags)
                    then nanoConcreteMethods glob' else []
     -- Imported selectors/instances are already in ESC form.  Only build
@@ -388,6 +385,7 @@ nanoMethodRules mn defs candidates = (map fst selected, concatMap snd selected)
     staticCapture (Var _) = True
     staticCapture (Lit _) = True
     staticCapture (Esc _ _) = True
+    staticCapture (Sc _ _ _) = True
     -- A known PAP of atoms is already in WHNF: sharing its application
     -- cell is not sharing a computation.  Reuse the backend's existing
     -- conservative test, including its exclusions for seq, Y and I/O.
