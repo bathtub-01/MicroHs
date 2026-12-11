@@ -25,6 +25,9 @@ import Ouros.IO
 seq :: forall a b . a -> b -> b
 seq = primitive "seq"
 
+par :: forall a b . a -> b -> b
+par = primitive "par"
+
 data Cmp = EQ | LT | GT
 
 data Maybe a = Nothing | Just a
