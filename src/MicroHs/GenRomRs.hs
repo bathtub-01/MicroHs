@@ -94,6 +94,9 @@ y = atomIndent "Y,\n"
 seqStr :: String -> String
 seqStr = atomIndent "Seq,\n"
 
+parStr :: String -> String
+parStr = atomIndent "Par,\n"
+
 divStr :: String -> String
 divStr = atomIndent "Prm(Div, false),\n"
 
@@ -146,6 +149,7 @@ putAtom atm =
   let
     atom (Prm "Y") = y
     atom (Prm "seq") = seqStr
+    atom (Prm "par") = parStr
     atom (Prm "div") = divStr
     atom (Prm "mod") = modStr
     atom (Prm "IO.Write") = io True
